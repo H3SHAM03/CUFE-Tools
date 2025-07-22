@@ -31,6 +31,18 @@ logger = logging.getLogger("ExcelWatcher")
 
 load_dotenv()
 
+# Get admin ID from environment variable
+ADMIN_ID = os.getenv('ADMIN_ID')
+if ADMIN_ID:
+    try:
+        ADMIN_ID = int(ADMIN_ID)
+        logger.info(f"Admin ID configured: {ADMIN_ID}")
+    except ValueError:
+        logger.error("Invalid ADMIN_ID in environment variables. Must be an integer.")
+        ADMIN_ID = None
+else:
+    logger.warning("No ADMIN_ID set in environment variables. Broadcast feature disabled.")
+
 # MongoDB connection with proper retry and pooling settings
 def get_mongo_client():
     try:
@@ -71,6 +83,10 @@ except Exception as e:
 # Define states for conversation
 class CourseSelectionStates(StatesGroup):
     waiting_for_choice = State()
+
+# Broadcast state for admin
+class BroadcastStates(StatesGroup):
+    waiting_for_message = State()
 
 # Initialize bot with state storage
 state_storage = StateMemoryStorage()
@@ -400,7 +416,6 @@ def check_list():
                 sort=[('last_checked', 1)],  # Check oldest files first
                 limit=batch_size
             )
-            
             files_batch = list(cursor)
             if not files_batch:
                 logger.info("No files to check, sleeping")
@@ -515,6 +530,134 @@ def remove_excel_link(message):
         logger.error(f"Error in remove_excel_link: {e}", exc_info=True)
         bot.reply_to(message, "An error occurred while removing the file. Please try again later.")
 
+def is_admin(user_id):
+    """Check if the user is the admin"""
+    return ADMIN_ID and user_id == ADMIN_ID
+
+@bot.message_handler(commands=['broadcast'])
+def broadcast_command(message):
+    """Handle the broadcast command - admin only"""
+    user_id = message.from_user.id
+    
+    if not is_admin(user_id):
+        logger.warning(f"Unauthorized broadcast attempt by user {user_id}")
+        bot.reply_to(message, "You are not authorized to use this command.")
+        return
+    
+    logger.info(f"Admin {user_id} initiated broadcast")
+    bot.reply_to(message, "You are about to send a message to all users. Please enter your broadcast message:")
+    bot.set_state(user_id, BroadcastStates.waiting_for_message, message.chat.id)
+
+@bot.message_handler(state=BroadcastStates.waiting_for_message, content_types=['text'])
+def handle_broadcast_message(message):
+    """Process the broadcast message from admin"""
+    user_id = message.from_user.id
+    
+    if not is_admin(user_id):
+        bot.delete_state(user_id, message.chat.id)
+        return
+    
+    broadcast_text = message.text
+    if not broadcast_text or broadcast_text.strip() == "":
+        bot.reply_to(message, "Empty message. Broadcast canceled.")
+        bot.delete_state(user_id, message.chat.id)
+        return
+    
+    # Add a header to the broadcast message
+    formatted_message = f"📢 ANNOUNCEMENT FROM ADMIN:\n\n{broadcast_text}"
+    
+    # Start broadcasting in a separate thread to avoid blocking
+    threading.Thread(target=send_broadcast, args=(formatted_message, user_id)).start()
+    
+    bot.reply_to(message, "Broadcasting message to all users...")
+    bot.delete_state(user_id, message.chat.id)
+
+def send_broadcast(message_text, admin_id):
+    """Send broadcast message to all users"""
+    try:
+        # Get all users from the database
+        users = list(safe_mongo_operation(users_collection.find, {}, {'user_id': 1}))
+        total_users = len(users)
+        success_count = 0
+        fail_count = 0
+        
+        logger.info(f"Starting broadcast to {total_users} users")
+        
+        for user in users:
+            try:
+                user_id = user.get('user_id')
+                if user_id and user_id != admin_id:  # Don't send to admin
+                    bot.send_message(user_id, message_text)
+                    success_count += 1
+                    # Add a small delay to avoid hitting rate limits
+                    time.sleep(0.1)
+            except Exception as e:
+                logger.error(f"Failed to send broadcast to user {user.get('user_id')}: {e}")
+                fail_count += 1
+        
+        # Report results back to admin
+        result_message = f"Broadcast completed:\n- Sent to: {success_count} users\n- Failed: {fail_count} users"
+        bot.send_message(admin_id, result_message)
+        logger.info(f"Broadcast completed. Success: {success_count}, Failed: {fail_count}")
+        
+    except Exception as e:
+        logger.error(f"Error in broadcast operation: {e}", exc_info=True)
+        bot.send_message(admin_id, f"Error during broadcast: {str(e)}")
+
+@bot.message_handler(commands=['stats'])
+def stats_command(message):
+    """Show system statistics - admin only"""
+    user_id = message.from_user.id
+    
+    if not is_admin(user_id):
+        bot.reply_to(message, "You are not authorized to use this command.")
+        return
+    
+    try:
+        users_count = safe_mongo_operation(users_collection.count_documents, {})
+        files_count = safe_mongo_operation(files_collection.count_documents, {})
+        
+        # Get some aggregate statistics
+        active_users = safe_mongo_operation(
+            files_collection.aggregate,
+            [{"$group": {"_id": "$user_id", "count": {"$sum": 1}}}, {"$count": "active_users"}]
+        )
+        active_users_count = next(active_users).get('active_users', 0) if active_users.alive else 0
+        
+        stats_text = (
+            f"📊 SYSTEM STATISTICS 📊\n\n"
+            f"Total users: {users_count}\n"
+            f"Active users: {active_users_count}\n"
+            f"Total files monitored: {files_count}\n"
+            f"System uptime: {get_uptime()}"
+        )
+        
+        bot.reply_to(message, stats_text)
+        logger.info(f"Admin {user_id} requested statistics")
+        
+    except Exception as e:
+        logger.error(f"Error retrieving statistics: {e}", exc_info=True)
+        bot.reply_to(message, "Error retrieving statistics. Please try again later.")
+
+# Track application start time for uptime calculation
+app_start_time = time.time()
+
+def get_uptime():
+    """Calculate and format the application uptime"""
+    uptime_seconds = int(time.time() - app_start_time)
+    days, remainder = divmod(uptime_seconds, 86400)
+    hours, remainder = divmod(remainder, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    
+    if days > 0:
+        return f"{days}d {hours}h {minutes}m {seconds}s"
+    elif hours > 0:
+        return f"{hours}h {minutes}m {seconds}s"
+    elif minutes > 0:
+        return f"{minutes}m {seconds}s"
+    else:
+        return f"{seconds}s"
+
 @bot.message_handler(commands=['help'])
 def help_command(message):
     help_text = """
@@ -525,6 +668,16 @@ Available commands:
     /remove <name> - Remove a file from monitoring
     /help - Show this help message
     """
+    
+    # Add admin commands if the user is an admin
+    if is_admin(message.from_user.id):
+        admin_commands = """
+Admin commands:
+    /broadcast - Send a message to all users
+    /stats - View system statistics
+    """
+        help_text += admin_commands
+    
     bot.reply_to(message, help_text)
 
 @bot.message_handler(func=lambda message: True)
