@@ -6,12 +6,67 @@ import sys
 import threading
 import os
 import time
+import logging
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 from telebot.handler_backends import State, StatesGroup
 from telebot.storage import StateMemoryStorage
+from pymongo import MongoClient, errors as mongo_errors
+from telebot.custom_filters import StateFilter
+import datetime
+import backoff
+import signal
+import functools
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("excelwatcher.log"),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger("ExcelWatcher")
 
 load_dotenv()
+
+# MongoDB connection with proper retry and pooling settings
+def get_mongo_client():
+    try:
+        # Configure MongoDB client with connection pooling and timeouts
+        client = MongoClient(
+            os.getenv('MONGO_URI'),
+            maxPoolSize=10,
+            minPoolSize=1,
+            maxIdleTimeMS=45000,
+            connectTimeoutMS=5000,
+            serverSelectionTimeoutMS=5000,
+            waitQueueTimeoutMS=5000,
+            retryWrites=True
+        )
+        # Test connection
+        client.admin.command('ping')
+        logger.info("Successfully connected to MongoDB")
+        return client
+    except Exception as e:
+        logger.critical(f"Error connecting to MongoDB: {e}")
+        raise
+
+# Initialize MongoDB client
+try:
+    mongo_client = get_mongo_client()
+    db = mongo_client['ExcelWatcher']
+    users_collection = db['users']
+    files_collection = db['files']
+    
+    # Create indexes for faster queries
+    users_collection.create_index("user_id", unique=True)
+    files_collection.create_index([("user_id", 1), ("name", 1)], unique=True)
+    files_collection.create_index("last_checked", sparse=True)
+except Exception as e:
+    logger.critical(f"Error setting up MongoDB: {e}")
+    sys.exit(1)
 
 # Define states for conversation
 class CourseSelectionStates(StatesGroup):
@@ -21,27 +76,125 @@ class CourseSelectionStates(StatesGroup):
 state_storage = StateMemoryStorage()
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 bot = telebot.TeleBot(BOT_TOKEN, state_storage=state_storage)
-users = []
-user_data = {}
-owner_links = []
 # Store temporary course data while waiting for user selection
 user_course_data = {}
 
-response = requests.get('https://std.eng.cu.edu.eg/ClassList.aspx?s=1')
-base_url = 'https://std.eng.cu.edu.eg/'
+# Safe MongoDB operations with retry for transient errors
+@backoff.on_exception(backoff.expo, 
+                     (mongo_errors.AutoReconnect, 
+                      mongo_errors.NetworkTimeout, 
+                      mongo_errors.ConnectionFailure),
+                     max_tries=5)
+def safe_mongo_operation(operation, *args, **kwargs):
+    """Executes MongoDB operations with retry logic for transient errors"""
+    try:
+        return operation(*args, **kwargs)
+    except (mongo_errors.AutoReconnect, mongo_errors.NetworkTimeout, 
+            mongo_errors.ConnectionFailure) as e:
+        logger.warning(f"MongoDB connection issue: {e}, retrying...")
+        raise
+    except Exception as e:
+        logger.error(f"MongoDB operation error: {e}")
+        raise
 
-soup = BeautifulSoup(response.content, 'html.parser')
+# Load course data with caching
+class CourseDataManager:
+    def __init__(self):
+        self.base_url = 'https://std.eng.cu.edu.eg/'
+        self.courses_data = None
+        self.last_update = None
+        self.update_interval = 3600  # 1 hour
+
+    def get_courses_data(self):
+        """Get course data with caching"""
+        current_time = time.time()
+        if self.courses_data is None or self.last_update is None or \
+           (current_time - self.last_update) > self.update_interval:
+            logger.info("Refreshing course data from website")
+            try:
+                response = requests.get(f'{self.base_url}ClassList.aspx?s=1', timeout=10)
+                soup = BeautifulSoup(response.content, 'html.parser')
+                self.courses_data = soup
+                self.last_update = current_time
+            except Exception as e:
+                logger.error(f"Error fetching course data: {e}")
+                if self.courses_data is None:
+                    raise
+        return self.courses_data
+
+    def find_courses_by_code(self, code):
+        """Find courses by code with optimized search"""
+        try:
+            soup = self.get_courses_data()
+            code = code.upper()
+            matching_cells = soup.find_all('td', string=lambda text: text and text.strip() == code)
+            
+            if not matching_cells:
+                return None
+                
+            # Get the parent tr for each matching td
+            matching_rows = [cell.parent for cell in matching_cells]
+            results = []
+            
+            # Build the results list
+            for row in matching_rows:
+                cells = row.find_all('td')
+                if len(cells) < 7:
+                    continue
+                    
+                try:
+                    link_elem = cells[-1].find('a', href=True)
+                    if not link_elem:
+                        continue
+                        
+                    link = self.base_url + link_elem.get('href')
+                    
+                    course_info = {
+                        'code': cells[0].text.strip(),
+                        'name': cells[1].text.strip(),
+                        'session': cells[3].text.strip(),
+                        'day': cells[4].text.strip(),
+                        'time': f"{cells[5].text.strip()}-{cells[6].text.strip()}",
+                        'link': link
+                    }
+                    
+                    results.append(course_info)
+                except Exception as e:
+                    logger.warning(f"Error processing course row: {e}")
+                    continue
+                
+            return results
+        except Exception as e:
+            logger.error(f"Error finding courses: {e}", exc_info=True)
+            return None
+
+# Initialize course data manager
+course_manager = CourseDataManager()
 
 def get_args(message):
     return message.split()[1:]
 
 @bot.message_handler(commands=['start', 'hello'])
 def send_welcome(message):
-    user_data[f'{message.from_user.id}'] = []
-    bot.reply_to(message, f"Hi {message.from_user.first_name}, how are you doing?")
-    if message.from_user.username not in users:
-        users.append(message.from_user.username)
-        save_data()
+    # Check if user exists, if not create them
+    user_id = message.from_user.id
+    
+    try:
+        user = safe_mongo_operation(users_collection.find_one, {'user_id': user_id})
+        
+        if not user:
+            safe_mongo_operation(users_collection.insert_one, {
+                'user_id': user_id,
+                'username': message.from_user.username,
+                'first_name': message.from_user.first_name,
+                'created_at': datetime.datetime.now()
+            })
+            logger.info(f"New user registered: {user_id} ({message.from_user.username})")
+        
+        bot.reply_to(message, f"Hi {message.from_user.first_name}, how are you doing?")
+    except Exception as e:
+        logger.error(f"Error in send_welcome: {e}", exc_info=True)
+        bot.reply_to(message, "Hello! I'm experiencing some technical difficulties. Please try again in a moment.")
 
 @bot.message_handler(commands=['add'])
 def add_excel_link(message):
@@ -52,124 +205,120 @@ def add_excel_link(message):
             return
             
         code = args[0]
-        name = ''
-        for i in args[1:]:
-            name += i
-            if i != args[-1]:
-                name += ' '
+        name = ' '.join(args[1:])
                 
+        logger.info(f"User {message.from_user.id} trying to add course with code {code}, name {name}")
+        
+        # Check if file with same name already exists
+        existing_file = safe_mongo_operation(
+            files_collection.find_one, 
+            {'user_id': message.from_user.id, 'name': name}
+        )
+        
+        if existing_file:
+            bot.reply_to(message, f"A file with name '{name}' already exists. Please use a different name or remove the existing one.")
+            return
+        
         # Start the course selection process
-        courses = find_courses(code, message)
+        courses = course_manager.find_courses_by_code(code)
         if not courses:
             bot.reply_to(message, f"No courses found with code {code}")
+            logger.info(f"No courses found with code {code} for user {message.from_user.id}")
             return
             
         # Store the course data and name for later use
         user_course_data[message.from_user.id] = {
             'courses': courses,
-            'name': name
+            'name': name,
+            'timestamp': time.time()  # Add timestamp for expiration
         }
+        
+        # Send the choices to the user
+        choice_text = "Please select a course by replying with the number:\n\n"
+        for i, course in enumerate(courses):
+            choice_text += f"{i+1}. {course['name']} - {course['session']} - {course['day']} {course['time']}\n"
+        
+        logger.info(f"Sending {len(courses)} course choices to user {message.from_user.id}")
+        bot.send_message(message.chat.id, choice_text)
         
         # Set state to waiting for choice
         bot.set_state(message.from_user.id, CourseSelectionStates.waiting_for_choice, message.chat.id)
         
     except Exception as e:
-        print(e)
-        bot.reply_to(message, "Usage: /add <code> <name>")
-
-def find_courses(input_code, message):
-    """Find courses matching the input code and return the data"""
-    input_code = input_code.upper()
-    matching_cells = soup.find_all('td', string=lambda text: text and text.strip() == input_code)
-    
-    if not matching_cells:
-        return None
-        
-    # Get the parent tr for each matching td
-    matching_rows = [cell.parent for cell in matching_cells]
-    results = []
-    choices = []
-    
-    # Build the choices list
-    for row in matching_rows:
-        cells = row.find_all('td')
-        link = base_url + cells[-1].find('a', href=True).get('href')
-        
-        course_info = {
-            'code': cells[0].text.strip(),
-            'name': cells[1].text.strip(),
-            'session': cells[3].text.strip(),
-            'day': cells[4].text.strip(),
-            'time': f"{cells[5].text.strip()}-{cells[6].text.strip()}",
-            'link': link
-        }
-        
-        results.append(course_info)
-        
-    if results:
-        # Send the choices to the user
-        choice_text = "Please select a course by replying with the number:\n\n"
-        for i, course in enumerate(results):
-            choice_text += f"{i+1}. {course['name']} - {course['session']} - {course['day']} {course['time']}\n"
-        
-        print(f"Sending course choices to user {message.from_user.id}")
-        bot.send_message(message.chat.id, choice_text)
-        print(f"Setting state to waiting_for_choice for user {message.from_user.id}")
-        bot.set_state(message.from_user.id, CourseSelectionStates.waiting_for_choice, message.chat.id)
-        return results
-    
-    return None
+        logger.error(f"Error in add_excel_link: {e}", exc_info=True)
+        bot.reply_to(message, "An error occurred. Please try again later.")
 
 @bot.message_handler(state=CourseSelectionStates.waiting_for_choice, content_types=['text'])
 def handle_course_choice(message):
     """Handle the user's course selection"""
-    print(f"Received selection: {message.text} from user {message.from_user.id}")
+    logger.info(f"Received selection: {message.text} from user {message.from_user.id}")
     try:
         user_id = message.from_user.id
         choice = int(message.text.strip()) - 1
         
-        print(f"User {user_id} selected choice {choice+1}")
-        print(f"Available user course data: {list(user_course_data.keys())}")
+        logger.info(f"User {user_id} selected choice {choice+1}")
         
-        if user_id not in user_course_data:
+        if user_id not in user_course_data or time.time() - user_course_data[user_id].get('timestamp', 0) > 300:  # 5 minutes timeout
             bot.reply_to(message, "Session expired. Please start over with /add command.")
             bot.delete_state(user_id, message.chat.id)
+            logger.warning(f"Session expired for user {user_id}")
+            if user_id in user_course_data:
+                del user_course_data[user_id]
             return
             
         courses = user_course_data[user_id]['courses']
         name = user_course_data[user_id]['name']
         
-        print(f"Found {len(courses)} courses for user {user_id}")
-        
         if choice < 0 or choice >= len(courses):
             bot.reply_to(message, f"Invalid choice. Please choose a number between 1 and {len(courses)}.")
+            logger.warning(f"User {user_id} made invalid choice: {choice+1}")
             return
             
         selected_course = courses[choice]
         link = selected_course['link']
         
-        print(f"Selected course: {selected_course['name']}, link: {link}")
+        logger.info(f"User {user_id} selected course: {selected_course['name']}, link: {link}")
         
-        # Now process the link like in the original function
-        response = requests.get(link)
-        if response.status_code != 200:
-            bot.reply_to(message, "Unable to download the file. Please check the link.")
-        else:
+        # Process the Excel file with timeout
+        try:
+            response = requests.get(link, timeout=10)
+            if response.status_code != 200:
+                bot.reply_to(message, "Unable to download the file. Please check the link.")
+                logger.error(f"Failed to download file from {link}: Status code {response.status_code}")
+                return
+                
             df = pd.read_excel(BytesIO(response.content))
             row_count = len(df.axes[0])
             
-            if f'{user_id}' not in user_data:
-                user_data[f'{user_id}'] = []
-                
-            user_data[f'{user_id}'].append({
-                'name': name, 
-                'link': link, 
-                'row_count': row_count, 
-                'username': message.from_user.username
-            })
+            # Store file data in MongoDB with proper timestamp
+            file_doc = {
+                'user_id': user_id,
+                'name': name,
+                'link': link,
+                'row_count': row_count,
+                'username': message.from_user.username,
+                'created_at': datetime.datetime.now(),
+                'last_checked': datetime.datetime.now(),
+                'course_info': selected_course
+            }
             
-            bot.reply_to(message, f"File {name} added successfully")
-            save_data()
+            # Use upsert to avoid duplicates
+            result = safe_mongo_operation(
+                files_collection.update_one,
+                {'user_id': user_id, 'name': name},
+                {'$set': file_doc},
+                upsert=True
+            )
+            
+            logger.info(f"File {name} added successfully for user {user_id}, with {row_count} rows")
+            bot.reply_to(message, f"File {name} added successfully with {row_count} rows")
+            
+        except requests.Timeout:
+            logger.error(f"Timeout downloading file from {link}")
+            bot.reply_to(message, "The request timed out. The server might be busy. Please try again later.")
+        except Exception as e:
+            logger.error(f"Error processing Excel file: {e}", exc_info=True)
+            bot.reply_to(message, "Error processing the Excel file. Please try again.")
             
         # Clean up temporary data and reset state
         if user_id in user_course_data:
@@ -177,101 +326,279 @@ def handle_course_choice(message):
         bot.delete_state(user_id, message.chat.id)
         
     except ValueError as ve:
-        print(f"ValueError: {ve}")
+        logger.warning(f"ValueError in handle_course_choice: {ve}")
         bot.reply_to(message, "Please enter a valid number.")
     except Exception as e:
-        print(f"Exception in handle_course_choice: {e}")
+        logger.error(f"Exception in handle_course_choice: {e}", exc_info=True)
         bot.reply_to(message, "An error occurred. Please try again.")
         bot.delete_state(message.from_user.id, message.chat.id)
+        if message.from_user.id in user_course_data:
+            del user_course_data[message.from_user.id]
+
+def check_files_batch(files_batch):
+    """Process a batch of files more efficiently"""
+    results = []
+    
+    for file in files_batch:
+        try:
+            file_id = file['_id']
+            
+            # Update last_checked timestamp first to avoid repeated checks on failure
+            safe_mongo_operation(
+                files_collection.update_one,
+                {'_id': file_id},
+                {'$set': {'last_checked': datetime.datetime.now()}},
+                upsert=True
+            )
+            
+            response = requests.get(file['link'], timeout=10)
+            df = pd.read_excel(BytesIO(response.content))
+            current_rows = len(df.axes[0])
+            
+            result = {
+                'file': file,
+                'current_rows': current_rows,
+                'success': True
+            }
+            results.append(result)
+            
+        except Exception as e:
+            logger.error(f"Error checking file {file.get('name', 'unknown')}: {e}")
+            results.append({
+                'file': file,
+                'success': False,
+                'error': str(e)
+            })
+    
+    return results
 
 def check_list():
+    """Check files for updates with improved efficiency"""
+    logger.info("Starting background thread for file checking")
+    
+    # Cleanup routine for stale user_course_data
+    def cleanup_stale_data():
+        current_time = time.time()
+        stale_keys = []
+        for user_id, data in user_course_data.items():
+            if current_time - data.get('timestamp', 0) > 600:  # 10 minutes
+                stale_keys.append(user_id)
+        
+        for key in stale_keys:
+            del user_course_data[key]
+            logger.info(f"Cleaned up stale course data for user {key}")
+    
     while True:
-        for key in list(user_data.keys()):
-            for i in user_data[key]:
-                try:
-                    response = requests.get(i['link'])
-                    df = pd.read_excel(BytesIO(response.content))
-                    if len(df.axes[0]) > i['row_count']:
-                        bot.send_message(key,f"Bad News!\nFile {i['name']} has been updated from {i['row_count']} to {len(df.axes[0])}")
-                    elif len(df.axes[0]) < i['row_count']:
-                        bot.send_message(key,f"Good News!\nFile {i['name']} has been updated from {i['row_count']} to {len(df.axes[0])}")
-                    i['row_count'] = len(df.axes[0])
-                except Exception as e:
-                    print(e)
+        try:
+            # Cleanup stale data
+            cleanup_stale_data()
+            
+            # Process files in batches for better efficiency
+            batch_size = 10
+            cursor = safe_mongo_operation(
+                files_collection.find,
+                sort=[('last_checked', 1)],  # Check oldest files first
+                limit=batch_size
+            )
+            
+            files_batch = list(cursor)
+            if not files_batch:
+                logger.info("No files to check, sleeping")
+                time.sleep(60)
+                continue
                 
+            logger.info(f"Checking batch of {len(files_batch)} files for updates")
+            
+            # Process the batch
+            results = check_files_batch(files_batch)
+            
+            # Handle results
+            for result in results:
+                if not result['success']:
+                    continue
+                    
+                file = result['file']
+                current_rows = result['current_rows']
+                old_row_count = file['row_count']
+                
+                if current_rows != old_row_count:
+                    # Update row count in database
+                    safe_mongo_operation(
+                        files_collection.update_one,
+                        {'_id': file['_id']},
+                        {'$set': {'row_count': current_rows}}
+                    )
+                    
+                    if current_rows > old_row_count:
+                        message = f"Bad News!\nFile {file['name']} has been updated from {old_row_count} to {current_rows}"
+                        logger.info(f"File {file['name']} for user {file['user_id']} updated: {old_row_count} -> {current_rows} (increased)")
+                    else:
+                        message = f"Good News!\nFile {file['name']} has been updated from {old_row_count} to {current_rows}"
+                        logger.info(f"File {file['name']} for user {file['user_id']} updated: {old_row_count} -> {current_rows} (decreased)")
+                    
+                    try:
+                        bot.send_message(file['user_id'], message)
+                    except Exception as e:
+                        logger.error(f"Failed to send notification to user {file['user_id']}: {e}")
+            
+            # Sleep between batches to avoid rate limiting
+            time.sleep(5)
+            
+        except Exception as e:
+            logger.error(f"Error in check_list main loop: {e}", exc_info=True)
+            time.sleep(60)  # Wait a minute before trying again
 
 @bot.message_handler(commands=['list'])
 def links_list(message):
-    text = ''
-    for i,link in enumerate(user_data[f'{message.from_user.id}']):
-        text = text + f'{i+1}. ' + f'Name: {link["name"]}\nLink: {link["link"]}\nNumber of rows: {link["row_count"]}\n\n'
-    if text != '':
-        bot.reply_to(message,text)
-    else:
-        bot.reply_to(message,'List is empty')
-    print(user_data)
-    print(users)
+    user_id = message.from_user.id
+    
+    try:
+        # Get all files for this user from MongoDB
+        files = list(safe_mongo_operation(
+            files_collection.find, 
+            {'user_id': user_id}
+        ))
+        
+        if not files:
+            bot.reply_to(message, 'List is empty')
+            return
+        
+        text = 'Your monitored files:\n\n'
+        for i, file in enumerate(files):
+            text += f"{i+1}. Name: {file['name']}\n"
+            text += f"   Rows: {file['row_count']}\n"
+            
+            # Add last checked time if available
+            if 'last_checked' in file:
+                last_checked = file['last_checked'].strftime('%Y-%m-%d %H:%M:%S')
+                text += f"   Last checked: {last_checked}\n"
+            
+            # Add course info if available
+            if 'course_info' in file:
+                course = file['course_info']
+                text += f"   Course: {course.get('name', 'N/A')} - {course.get('session', 'N/A')} - {course.get('day', 'N/A')}\n"
+            
+            text += "\n"
+        
+        bot.reply_to(message, text)
+    except Exception as e:
+        logger.error(f"Error in links_list: {e}", exc_info=True)
+        bot.reply_to(message, "An error occurred while retrieving your files. Please try again later.")
 
 @bot.message_handler(commands=['remove'])
 def remove_excel_link(message):
     try:
-        name = get_args(message.text)[0]
-        name = ''
-        for i in get_args(message.text)[0:]:
-            name += i
-            if i != get_args(message.text)[-1]:
-                name += ' '
-        for i in user_data[f'{message.from_user.id}']:
-            if i['name'] == name:
-                user_data[f'{message.from_user.id}'].remove(i)
-                bot.reply_to(message,f"File {name} removed successfully")
-                save_data()
-                return
-        bot.reply_to(message,f"File {name} not found in list")
+        user_id = message.from_user.id
+        
+        if len(get_args(message.text)) == 0:
+            bot.reply_to(message, "Usage: /remove <name>")
+            return
+            
+        name = ' '.join(get_args(message.text))
+        
+        logger.info(f"User {user_id} trying to remove file {name}")
+        
+        # Find and remove the file from MongoDB
+        result = safe_mongo_operation(
+            files_collection.delete_one,
+            {'user_id': user_id, 'name': name}
+        )
+        
+        if result.deleted_count > 0:
+            logger.info(f"File {name} removed successfully for user {user_id}")
+            bot.reply_to(message, f"File {name} removed successfully")
+        else:
+            logger.warning(f"File {name} not found for user {user_id}")
+            bot.reply_to(message, f"File {name} not found in list")
+            
     except Exception as e:
-        print(e)
-        bot.reply_to(message,"Usage: /remove <name>")
+        logger.error(f"Error in remove_excel_link: {e}", exc_info=True)
+        bot.reply_to(message, "An error occurred while removing the file. Please try again later.")
 
-def save_data():
-    try:
-        with open('user data.txt','w') as f:
-            f.write(str(user_data))
-    except Exception as e:
-        print(e)
-
-def read_data():
-    try:
-        f = open('user data.txt','r')
-    except:
-        open('user data.txt','x')
-        f = open('user data.txt','r')
-    data = f.read()
-    global user_data
-    if data == '':
-        user_data = {}
-        f.close()
-    else:
-        user_data = eval(data)
-        f.close()        
-
-read_data()
-t = threading.Thread(target=check_list)
-t.start()
+@bot.message_handler(commands=['help'])
+def help_command(message):
+    help_text = """
+Available commands:
+    /start - Start the bot
+    /add <code> <name> - Add a new file to monitor
+    /list - List all monitored files
+    /remove <name> - Remove a file from monitoring
+    /help - Show this help message
+    """
+    bot.reply_to(message, help_text)
 
 @bot.message_handler(func=lambda message: True)
 def catch_all(message):
     """Catch all messages that don't match other handlers"""
-    print(f"Received message: {message.text}")
+    logger.debug(f"Received message: {message.text} from user {message.from_user.id}")
     user_id = message.from_user.id
     chat_id = message.chat.id
     
     # Check if user is in a state
     current_state = bot.get_state(user_id, chat_id)
-    print(f"Current state for user {user_id}: {current_state}")
+    logger.debug(f"Current state for user {user_id}: {current_state}")
     
     if current_state == CourseSelectionStates.waiting_for_choice.name:
         handle_course_choice(message)
     else:
         bot.reply_to(message, "I don't understand that command. Try /help for a list of commands.")
 
-bot.infinity_polling()
+# MongoDB connection monitoring
+def check_mongo_connection():
+    """Periodically check MongoDB connection and reconnect if needed"""
+    global mongo_client, db, users_collection, files_collection
+    
+    while True:
+        try:
+            # Ping MongoDB to check connection
+            mongo_client.admin.command('ping')
+            time.sleep(60)  # Check every minute
+        except Exception as e:
+            logger.error(f"MongoDB connection lost: {e}")
+            try:
+                # Try to reconnect
+                mongo_client = get_mongo_client()
+                db = mongo_client['ExcelWatcher']
+                users_collection = db['users']
+                files_collection = db['files']
+                logger.info("Successfully reconnected to MongoDB")
+            except Exception as reconnect_error:
+                logger.critical(f"Failed to reconnect to MongoDB: {reconnect_error}")
+            time.sleep(5)  # Wait before next check
+
+# Handle graceful shutdown
+def signal_handler(sig, frame):
+    logger.info("Received shutdown signal, closing connections...")
+    try:
+        mongo_client.close()
+        logger.info("MongoDB connection closed")
+    except Exception as e:
+        logger.error(f"Error closing MongoDB connection: {e}")
+    
+    logger.info("Exiting application")
+    sys.exit(0)
+
+# Register signal handlers
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
+
+# Add state filter
+bot.add_custom_filter(StateFilter(bot))
+
+# Start background threads
+mongo_monitor_thread = threading.Thread(target=check_mongo_connection, daemon=True)
+mongo_monitor_thread.start()
+
+file_check_thread = threading.Thread(target=check_list, daemon=True)
+file_check_thread.start()
+
+# Start bot with automatic reconnection
+logger.info("Starting Excel Watcher bot")
+while True:
+    try:
+        logger.info("Bot polling started")
+        bot.infinity_polling(timeout=60, long_polling_timeout=30)
+    except Exception as e:
+        logger.error(f"Bot polling error: {e}", exc_info=True)
+        logger.info("Reconnecting in 10 seconds...")
+        time.sleep(10)
