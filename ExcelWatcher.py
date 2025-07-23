@@ -203,6 +203,7 @@ def send_welcome(message):
                 'user_id': user_id,
                 'username': message.from_user.username,
                 'first_name': message.from_user.first_name,
+                'last_name': message.from_user.last_name,
                 'created_at': datetime.datetime.now()
             })
             logger.info(f"New user registered: {user_id} ({message.from_user.username})")
@@ -388,6 +389,59 @@ def check_files_batch(files_batch):
     
     return results
 
+def cleanup_old_files():
+    """Delete files that have been monitored for more than 90 days"""
+    logger.info("Starting cleanup of old files")
+    
+    while True:
+        try:
+            # Calculate the cutoff date (90 days ago)
+            cutoff_date = datetime.datetime.now() - datetime.timedelta(days=90)
+            
+            # Find files older than 90 days
+            old_files = safe_mongo_operation(
+                files_collection.find,
+                {'created_at': {'$lt': cutoff_date}}
+            )
+            
+            deleted_count = 0
+            notification_sent = set()
+            
+            # Process and delete old files
+            for file in old_files:
+                user_id = file.get('user_id')
+                file_name = file.get('name', 'Unknown')
+                
+                # Delete the file from the database
+                safe_mongo_operation(
+                    files_collection.delete_one,
+                    {'_id': file['_id']}
+                )
+                deleted_count += 1
+                
+                # Send notification to user if we haven't already in this cleanup cycle
+                if user_id and user_id not in notification_sent:
+                    try:
+                        bot.send_message(
+                            user_id, 
+                            f"Some of your monitored files have been automatically deleted after 90 days of monitoring. "
+                            f"Use /list to see your current files."
+                        )
+                        notification_sent.add(user_id)
+                    except Exception as e:
+                        logger.error(f"Failed to send cleanup notification to user {user_id}: {e}")
+            
+            if deleted_count > 0:
+                logger.info(f"Deleted {deleted_count} files that were older than 90 days")
+            
+            # Run once a week
+            time.sleep(7 * 24 * 60 * 60)  # 7 days
+            
+        except Exception as e:
+            logger.error(f"Error in cleanup_old_files: {e}", exc_info=True)
+            # If there's an error, still wait before trying again
+            time.sleep(24 * 60 * 60)  # 1 day
+
 def check_list():
     """Check files for updates with improved efficiency"""
     logger.info("Starting background thread for file checking")
@@ -483,17 +537,20 @@ def links_list(message):
             text += f"{i+1}. Name: {file['name']}\n"
             text += f"   Rows: {file['row_count']}\n"
             
-            # Add last checked time if available
-            if 'last_checked' in file:
-                last_checked = file['last_checked'].strftime('%Y-%m-%d %H:%M:%S')
-                text += f"   Last checked: {last_checked}\n"
+            # Add days since creation if available
+            if 'created_at' in file:
+                days_monitored = (datetime.datetime.now() - file['created_at']).days
+                text += f"   Monitored for: {days_monitored} days\n"
             
             # Add course info if available
             if 'course_info' in file:
                 course = file['course_info']
-                text += f"   Course: {course.get('name', 'N/A')} - {course.get('session', 'N/A')} - {course.get('day', 'N/A')}\n"
+                text += f"   Course: {course.get('name', 'N/A')} - {course.get('session', 'N/A')} - {course.get('day', 'N/A')} - {course.get('time', 'N/A')}\n"
             
             text += "\n"
+        
+        # Add notice about 90-day policy
+        text += "⚠️ NOTE: Files monitored for more than 90 days will be automatically deleted."
         
         bot.reply_to(message, text)
     except Exception as e:
@@ -744,6 +801,11 @@ mongo_monitor_thread.start()
 
 file_check_thread = threading.Thread(target=check_list, daemon=True)
 file_check_thread.start()
+
+# Start the cleanup thread
+cleanup_thread = threading.Thread(target=cleanup_old_files, daemon=True)
+cleanup_thread.start()
+logger.info("File cleanup thread started")
 
 # Start bot with automatic reconnection
 logger.info("Starting Excel Watcher bot")
