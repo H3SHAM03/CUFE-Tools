@@ -88,12 +88,190 @@ class CourseSelectionStates(StatesGroup):
 class BroadcastStates(StatesGroup):
     waiting_for_message = State()
 
-# Initialize bot with state storage
-state_storage = StateMemoryStorage()
-BOT_TOKEN = os.getenv('BOT_TOKEN')
-bot = telebot.TeleBot(BOT_TOKEN, state_storage=state_storage)
-# Store temporary course data while waiting for user selection
-user_course_data = {}
+# Language selection state
+class LanguageStates(StatesGroup):
+    waiting_for_language = State()
+
+# Language support system
+class LanguageManager:
+    def __init__(self):
+        self.translations = {
+            'en': {
+                'welcome': "Hi {name}, how are you doing?",
+                'add_usage': "Usage: /add <code> <name>",
+                'file_exists': "A file with name '{name}' already exists. Please use a different name or remove the existing one.",
+                'no_courses_found': "No courses found with code {code}",
+                'select_course': "Please select a course by replying with the number:\n\n",
+                'file_added': "File {name} added successfully with {rows} students",
+                'session_expired': "Session expired. Please start over with /add command.",
+                'invalid_choice': "Invalid choice. Please choose a number between 1 and {max}.",
+                'download_error': "Unable to download the file. Please check the link.",
+                'timeout_error': "The request timed out. The server might be busy. Please try again later.",
+                'excel_error': "Error processing the Excel file. Please try again.",
+                'valid_number': "Please enter a valid number.",
+                'error_occurred': "An error occurred. Please try again.",
+                'list_empty': "List is empty",
+                'monitored_files': "Your monitored files:\n\n",
+                'monitored_for': "Monitored for: {days} days",
+                'course_info': "Course: {name} - {session} - {day} - {time}",
+                'auto_delete_notice': "⚠️ NOTE: Files monitored for more than 90 days will be automatically deleted.",
+                'remove_usage': "Usage: /remove <name>",
+                'file_removed': "File {name} removed successfully",
+                'file_not_found': "File {name} not found in list",
+                'unauthorized': "You are not authorized to use this command.",
+                'broadcast_prompt': "You are about to send a message to all users. Please enter your broadcast message:",
+                'broadcast_empty': "Empty message. Broadcast canceled.",
+                'broadcasting': "Broadcasting message to all users...",
+                'broadcast_completed': "Broadcast completed:\n- Sent to: {success} users\n- Failed: {fail} users",
+                'stats_title': "📊 SYSTEM STATISTICS 📊\n\n",
+                'total_users': "Total users: {count}",
+                'active_users': "Active users: {count}",
+                'total_files': "Total files monitored: {count}",
+                'system_uptime': "System uptime: {uptime}",
+                'help_text': """
+Available commands:
+    /start - Start the bot
+    /add <code> <name> - Add a new file to monitor
+    /list - List all monitored files
+    /remove <name> - Remove a file from monitoring
+    /language - Change language
+    /donate - Support the developer
+    /help - Show this help message
+    """,
+                'admin_commands': """
+Admin commands:
+    /broadcast - Send a message to all users
+    /stats - View system statistics
+    """,
+                'donate_text': """
+💝 SUPPORT THE DEVELOPER 💝
+
+If you find this bot helpful, consider supporting its development:
+
+💳 PayPal: https://paypal.me/H3SHAM03
+☕ Buy Me a Coffee: https://coff.ee/h3sham
+📱 Instapay: @h3sham03
+📞 Vodafone Cash: +201001500921
+
+Your support helps keep this bot running and free for everyone! 🙏
+
+Thank you for using CUFE Courses Watcher Bot! ❤️
+    """,
+                'bad_news': "Bad News!\nFile {name} has been updated from {old} to {new}",
+                'good_news': "Good News!\nFile {name} has been updated from {old} to {new}",
+                'cleanup_notification': "Some of your monitored files have been automatically deleted after 90 days of monitoring. Use /list to see your current files.",
+                'unknown_command': "I don't understand that command. Try /help for a list of commands.",
+                'technical_difficulties': "Hello! I'm experiencing some technical difficulties. Please try again in a moment.",
+                'language_prompt': "🌐 Please select your language / يرجى اختيار لغتك:\n\n1. English\n2. العربية",
+                'language_changed': "Language changed to English ✅",
+                'invalid_language': "Invalid choice. Please choose 1 for English or 2 for Arabic."
+            },
+            'ar': {
+                'welcome': "ازيك يا {name}، عامل ايه؟",
+                'add_usage': "الاستخدام: /add <الكود> <الاسم>",
+                'file_exists': "يوجد ملف بالاسم '{name}' بالفعل. يرجى استخدام اسم مختلف أو حذف الملف الموجود.",
+                'no_courses_found': "مفيش مادة حاليا بالكود {code}",
+                'select_course': "يرجى اختيار المادة بالرد بكود المادة:\n\n",
+                'file_added': "تم إضافة الملف {name} بنجاح و فيه {rows} طالب مسجلها",
+                'session_expired': "انتهت صلاحية الجلسة. يرجى البدء من جديد باستخدام أمر /add.",
+                'invalid_choice': "اختيار غير صحيح. يرجى اختيار رقم بين 1 و {max}.",
+                'download_error': "لا يمكن تحميل الملف. يرجى التحقق من الرابط.",
+                'timeout_error': "انتهت مهلة الطلب. قد يكون الخادم مشغولاً. يرجى المحاولة مرة أخرى لاحقاً.",
+                'excel_error': "خطأ في معالجة ملف الإكسل. يرجى المحاولة مرة أخرى.",
+                'valid_number': "يرجى إدخال رقم صحيح.",
+                'error_occurred': "حدث خطأ. يرجى المحاولة مرة أخرى.",
+                'list_empty': "القائمة فارغة",
+                'monitored_files': "الملفات المراقبة:\n\n",
+                'monitored_for': "مراقب لمدة: {days} يوم",
+                'course_info': "المادة: {name} - {session} - {day} - {time}",
+                'auto_delete_notice': "⚠️ ملاحظة: الملفات المراقبة لأكثر من 90 يوماً سيتم حذفها تلقائياً.",
+                'remove_usage': "الاستخدام: /remove <الاسم>",
+                'file_removed': "تم حذف الملف {name} بنجاح",
+                'file_not_found': "الملف {name} غير موجود في القائمة",
+                'unauthorized': "غير مصرح لك باستخدام هذا الأمر.",
+                'broadcast_prompt': "أنت على وشك إرسال رسالة لجميع المستخدمين. يرجى إدخال رسالة البث:",
+                'broadcast_empty': "رسالة فارغة. تم إلغاء البث.",
+                'broadcasting': "جاري بث الرسالة لجميع المستخدمين...",
+                'broadcast_completed': "تم إكمال البث:\n- تم الإرسال إلى: {success} مستخدم\n- فشل: {fail} مستخدم",
+                'stats_title': "📊 إحصائيات النظام 📊\n\n",
+                'total_users': "إجمالي المستخدمين: {count}",
+                'active_users': "المستخدمون النشطون: {count}",
+                'total_files': "إجمالي الملفات المراقبة: {count}",
+                'system_uptime': "وقت تشغيل النظام: {uptime}",
+                'help_text': """
+الأوامر المتاحة:
+    /start - بدء تشغيل البوت
+    /add <الكود> <الاسم> - إضافة ملف جديد للمراقبة
+    /list - عرض جميع الملفات المراقبة
+    /remove <الاسم> - حذف ملف من المراقبة
+    /language - تغيير اللغة
+    /donate - دعم المطور
+    /help - عرض هذه الرسالة
+    """,
+                'admin_commands': """
+أوامر المشرف:
+    /broadcast - إرسال رسالة لجميع المستخدمين
+    /stats - عرض إحصائيات النظام
+    """,
+                'donate_text': """
+💝 ادعم المطور 💝
+
+إذا كان هذا البوت مفيداً لك، فكر في دعم تطويره:
+
+💳 PayPal: https://paypal.me/H3SHAM03
+☕ Buy Me a Coffee: https://coff.ee/h3sham
+📱 Instapay: @h3sham03
+📞 فودافون كاش: +201001500921
+
+دعمك يساعد في الحفاظ على هذا البوت مجانياً للجميع! 🙏
+
+شكراً لاستخدام بوت مراقب مواد هندسة القاهرة! ❤️
+    """,
+                'bad_news': "أخبار سيئة!\nتم تحديث الملف {name} من {old} إلى {new}",
+                'good_news': "أخبار جيدة!\nتم تحديث الملف {name} من {old} إلى {new}",
+                'cleanup_notification': "تم حذف بعض ملفاتك المراقبة تلقائياً بعد 90 يوماً من المراقبة. استخدم /list لرؤية ملفاتك الحالية.",
+                'unknown_command': "لا أفهم هذا الأمر. جرب /help لقائمة الأوامر.",
+                'technical_difficulties': "مرحباً! أواجه بعض الصعوبات التقنية. يرجى المحاولة مرة أخرى بعد قليل.",
+                'language_prompt': "🌐 Please select your language / يرجى اختيار لغتك:\n\n1. English\n2. العربية",
+                'language_changed': "تم تغيير اللغة إلى العربية ✅",
+                'invalid_language': "اختيار غير صحيح. يرجى اختيار 1 للإنجليزية أو 2 للعربية."
+            }
+        }
+    
+    def get_user_language(self, user_id):
+        """Get user's preferred language from database"""
+        try:
+            user = safe_mongo_operation(users_collection.find_one, {'user_id': user_id})
+            return user.get('language', 'en') if user else 'en'
+        except Exception as e:
+            logger.error(f"Error getting user language: {e}")
+            return 'en'
+    
+    def set_user_language(self, user_id, language):
+        """Set user's preferred language in database"""
+        try:
+            safe_mongo_operation(
+                users_collection.update_one,
+                {'user_id': user_id},
+                {'$set': {'language': language}},
+                upsert=True
+            )
+        except Exception as e:
+            logger.error(f"Error setting user language: {e}")
+    
+    def get_text(self, user_id, key, **kwargs):
+        """Get translated text for user"""
+        language = self.get_user_language(user_id)
+        text = self.translations.get(language, self.translations['en']).get(key, key)
+        return text.format(**kwargs) if kwargs else text
+    
+    def detect_language_from_message(self, text):
+        """Simple language detection based on Arabic characters"""
+        arabic_chars = sum(1 for char in text if '\u0600' <= char <= '\u06FF')
+        return 'ar' if arabic_chars > len(text) * 0.3 else 'en'
+
+# Initialize language manager
+lang_manager = LanguageManager()
 
 # Safe MongoDB operations with retry for transient errors
 @backoff.on_exception(backoff.expo, 
@@ -199,71 +377,122 @@ def send_welcome(message):
         user = safe_mongo_operation(users_collection.find_one, {'user_id': user_id})
         
         if not user:
+            # Detect language from user's first message or use default
+            detected_lang = lang_manager.detect_language_from_message(message.text) if message.text else 'en'
+            
             safe_mongo_operation(users_collection.insert_one, {
                 'user_id': user_id,
                 'username': message.from_user.username,
                 'first_name': message.from_user.first_name,
                 'last_name': message.from_user.last_name,
+                'language': detected_lang,
                 'created_at': datetime.datetime.now()
             })
-            logger.info(f"New user registered: {user_id} ({message.from_user.username})")
+            logger.info(f"New user registered: {user_id} ({message.from_user.username}) with language {detected_lang}")
         
-        bot.reply_to(message, f"Hi {message.from_user.first_name}, how are you doing?")
+        welcome_text = lang_manager.get_text(user_id, 'welcome', name=message.from_user.first_name)
+        bot.reply_to(message, welcome_text)
     except Exception as e:
         logger.error(f"Error in send_welcome: {e}", exc_info=True)
-        bot.reply_to(message, "Hello! I'm experiencing some technical difficulties. Please try again in a moment.")
+        fallback_text = lang_manager.get_text(user_id, 'technical_difficulties')
+        bot.reply_to(message, fallback_text)
+
+@bot.message_handler(commands=['language'])
+def language_command(message):
+    """Handle language selection command"""
+    user_id = message.from_user.id
+    
+    try:
+        prompt_text = lang_manager.get_text(user_id, 'language_prompt')
+        bot.reply_to(message, prompt_text)
+        bot.set_state(user_id, LanguageStates.waiting_for_language, message.chat.id)
+    except Exception as e:
+        logger.error(f"Error in language_command: {e}", exc_info=True)
+        bot.reply_to(message, "Error occurred. Please try again.")
+
+@bot.message_handler(state=LanguageStates.waiting_for_language, content_types=['text'])
+def handle_language_choice(message):
+    """Handle language selection"""
+    user_id = message.from_user.id
+    
+    try:
+        choice = message.text.strip()
+        
+        if choice == '1':
+            lang_manager.set_user_language(user_id, 'en')
+            bot.reply_to(message, lang_manager.get_text(user_id, 'language_changed'))
+        elif choice == '2':
+            lang_manager.set_user_language(user_id, 'ar')
+            bot.reply_to(message, lang_manager.get_text(user_id, 'language_changed'))
+        else:
+            invalid_text = lang_manager.get_text(user_id, 'invalid_language')
+            bot.reply_to(message, invalid_text)
+            return
+        
+        bot.delete_state(user_id, message.chat.id)
+        logger.info(f"User {user_id} changed language to {'English' if choice == '1' else 'Arabic'}")
+        
+    except Exception as e:
+        logger.error(f"Error in handle_language_choice: {e}", exc_info=True)
+        bot.reply_to(message, "Error occurred. Please try again.")
+        bot.delete_state(user_id, message.chat.id)
 
 @bot.message_handler(commands=['add'])
 def add_excel_link(message):
     try:
+        user_id = message.from_user.id
         args = get_args(message.text)
         if len(args) < 2:
-            bot.reply_to(message, "Usage: /add <code> <name>")
+            usage_text = lang_manager.get_text(user_id, 'add_usage')
+            bot.reply_to(message, usage_text)
             return
             
         code = args[0]
         name = ' '.join(args[1:])
                 
-        logger.info(f"User {message.from_user.id} trying to add course with code {code}, name {name}")
+        logger.info(f"User {user_id} trying to add course with code {code}, name {name}")
         
         # Check if file with same name already exists
         existing_file = safe_mongo_operation(
             files_collection.find_one, 
-            {'user_id': message.from_user.id, 'name': name}
+            {'user_id': user_id, 'name': name}
         )
         
         if existing_file:
-            bot.reply_to(message, f"A file with name '{name}' already exists. Please use a different name or remove the existing one.")
+            exists_text = lang_manager.get_text(user_id, 'file_exists', name=name)
+            bot.reply_to(message, exists_text)
             return
         
         # Start the course selection process
         courses = course_manager.find_courses_by_code(code)
         if not courses:
-            bot.reply_to(message, f"No courses found with code {code}")
-            logger.info(f"No courses found with code {code} for user {message.from_user.id}")
+            no_courses_text = lang_manager.get_text(user_id, 'no_courses_found', code=code)
+            bot.reply_to(message, no_courses_text)
+            logger.info(f"No courses found with code {code} for user {user_id}")
             return
             
         # Store the course data and name for later use
-        user_course_data[message.from_user.id] = {
+        user_course_data[user_id] = {
             'courses': courses,
             'name': name,
-            'timestamp': time.time()  # Add timestamp for expiration
+            'timestamp': time.time()
         }
         
         # Send the choices to the user
-        choice_text = "Please select a course by replying with the number:\n\n"
+        choice_text = lang_manager.get_text(user_id, 'select_course')
         for i, course in enumerate(courses):
             choice_text += f"{i+1}. {course['name']} - {course['session']} - {course['day']} {course['time']}\n"
         
-        logger.info(f"Sending {len(courses)} course choices to user {message.from_user.id}")
+        logger.info(f"Sending {len(courses)} course choices to user {user_id}")
         bot.send_message(message.chat.id, choice_text)
         
         # Set state to waiting for choice
-        bot.set_state(message.from_user.id, CourseSelectionStates.waiting_for_choice, message.chat.id)
+        bot.set_state(user_id, CourseSelectionStates.waiting_for_choice, message.chat.id)
         
     except Exception as e:
         logger.error(f"Error in add_excel_link: {e}", exc_info=True)
-        bot.reply_to(message, "An error occurred. Please try again later.")
+        error_text = lang_manager.get_text(message.from_user.id, 'error_occurred')
+        bot.reply_to(message, error_text)
 
 @bot.message_handler(state=CourseSelectionStates.waiting_for_choice, content_types=['text'])
 def handle_course_choice(message):
@@ -276,7 +505,8 @@ def handle_course_choice(message):
         logger.info(f"User {user_id} selected choice {choice+1}")
         
         if user_id not in user_course_data or time.time() - user_course_data[user_id].get('timestamp', 0) > 300:  # 5 minutes timeout
-            bot.reply_to(message, "Session expired. Please start over with /add command.")
+            session_expired_text = lang_manager.get_text(user_id, 'session_expired')
+            bot.reply_to(message, session_expired_text)
             bot.delete_state(user_id, message.chat.id)
             logger.warning(f"Session expired for user {user_id}")
             if user_id in user_course_data:
@@ -287,7 +517,8 @@ def handle_course_choice(message):
         name = user_course_data[user_id]['name']
         
         if choice < 0 or choice >= len(courses):
-            bot.reply_to(message, f"Invalid choice. Please choose a number between 1 and {len(courses)}.")
+            invalid_text = lang_manager.get_text(user_id, 'invalid_choice', max=len(courses))
+            bot.reply_to(message, invalid_text)
             logger.warning(f"User {user_id} made invalid choice: {choice+1}")
             return
             
@@ -300,7 +531,8 @@ def handle_course_choice(message):
         try:
             response = requests.get(link, timeout=10)
             if response.status_code != 200:
-                bot.reply_to(message, "Unable to download the file. Please check the link.")
+                download_error_text = lang_manager.get_text(user_id, 'download_error')
+                bot.reply_to(message, download_error_text)
                 logger.error(f"Failed to download file from {link}: Status code {response.status_code}")
                 return
                 
@@ -328,14 +560,17 @@ def handle_course_choice(message):
             )
             
             logger.info(f"File {name} added successfully for user {user_id}, with {row_count} rows")
-            bot.reply_to(message, f"File {name} added successfully with {row_count} rows")
+            success_text = lang_manager.get_text(user_id, 'file_added', name=name, rows=row_count)
+            bot.reply_to(message, success_text)
             
         except requests.Timeout:
             logger.error(f"Timeout downloading file from {link}")
-            bot.reply_to(message, "The request timed out. The server might be busy. Please try again later.")
+            timeout_text = lang_manager.get_text(user_id, 'timeout_error')
+            bot.reply_to(message, timeout_text)
         except Exception as e:
             logger.error(f"Error processing Excel file: {e}", exc_info=True)
-            bot.reply_to(message, "Error processing the Excel file. Please try again.")
+            excel_error_text = lang_manager.get_text(user_id, 'excel_error')
+            bot.reply_to(message, excel_error_text)
             
         # Clean up temporary data and reset state
         if user_id in user_course_data:
@@ -344,10 +579,12 @@ def handle_course_choice(message):
         
     except ValueError as ve:
         logger.warning(f"ValueError in handle_course_choice: {ve}")
-        bot.reply_to(message, "Please enter a valid number.")
+        valid_number_text = lang_manager.get_text(message.from_user.id, 'valid_number')
+        bot.reply_to(message, valid_number_text)
     except Exception as e:
         logger.error(f"Exception in handle_course_choice: {e}", exc_info=True)
-        bot.reply_to(message, "An error occurred. Please try again.")
+        error_text = lang_manager.get_text(message.from_user.id, 'error_occurred')
+        bot.reply_to(message, error_text)
         bot.delete_state(message.from_user.id, message.chat.id)
         if message.from_user.id in user_course_data:
             del user_course_data[message.from_user.id]
@@ -422,11 +659,8 @@ def cleanup_old_files():
                 # Send notification to user if we haven't already in this cleanup cycle
                 if user_id and user_id not in notification_sent:
                     try:
-                        bot.send_message(
-                            user_id, 
-                            f"Some of your monitored files have been automatically deleted after 90 days of monitoring. "
-                            f"Use /list to see your current files."
-                        )
+                        cleanup_text = lang_manager.get_text(user_id, 'cleanup_notification')
+                        bot.send_message(user_id, cleanup_text)
                         notification_sent.add(user_id)
                     except Exception as e:
                         logger.error(f"Failed to send cleanup notification to user {user_id}: {e}")
@@ -498,18 +732,25 @@ def check_list():
                         {'$set': {'row_count': current_rows}}
                     )
                     
+                    user_id = file['user_id']
                     if current_rows > old_row_count:
-                        message = f"Bad News!\nFile {file['name']} has been updated from {old_row_count} to {current_rows}"
-                        logger.info(f"File {file['name']} for user {file['user_id']} updated: {old_row_count} -> {current_rows} (increased)")
+                        message_text = lang_manager.get_text(user_id, 'bad_news', 
+                                                           name=file['name'], 
+                                                           old=old_row_count, 
+                                                           new=current_rows)
+                        logger.info(f"File {file['name']} for user {user_id} updated: {old_row_count} -> {current_rows} (increased)")
                     else:
-                        message = f"Good News!\nFile {file['name']} has been updated from {old_row_count} to {current_rows}"
-                        logger.info(f"File {file['name']} for user {file['user_id']} updated: {old_row_count} -> {current_rows} (decreased)")
+                        message_text = lang_manager.get_text(user_id, 'good_news', 
+                                                           name=file['name'], 
+                                                           old=old_row_count, 
+                                                           new=current_rows)
+                        logger.info(f"File {file['name']} for user {user_id} updated: {old_row_count} -> {current_rows} (decreased)")
                     
                     try:
-                        bot.send_message(file['user_id'], message)
+                        bot.send_message(user_id, message_text)
                     except Exception as e:
-                        logger.error(f"Failed to send notification to user {file['user_id']}: {e}")
-            
+                        logger.error(f"Failed to send notification to user {user_id}: {e}")
+
             # Sleep between batches to avoid rate limiting
             time.sleep(5)
             
@@ -529,33 +770,42 @@ def links_list(message):
         ))
         
         if not files:
-            bot.reply_to(message, 'List is empty')
+            empty_text = lang_manager.get_text(user_id, 'list_empty')
+            bot.reply_to(message, empty_text)
             return
         
-        text = 'Your monitored files:\n\n'
+        text = lang_manager.get_text(user_id, 'monitored_files')
         for i, file in enumerate(files):
-            text += f"{i+1}. Name: {file['name']}\n"
-            text += f"   Rows: {file['row_count']}\n"
+            text += f"{i+1}. {lang_manager.get_text(user_id, 'name' if lang_manager.get_user_language(user_id) == 'ar' else 'Name')}: {file['name']}\n"
+            text += f"   {lang_manager.get_text(user_id, 'rows' if lang_manager.get_user_language(user_id) == 'ar' else 'Rows')}: {file['row_count']}\n"
             
             # Add days since creation if available
             if 'created_at' in file:
                 days_monitored = (datetime.datetime.now() - file['created_at']).days
-                text += f"   Monitored for: {days_monitored} days\n"
+                monitored_text = lang_manager.get_text(user_id, 'monitored_for', days=days_monitored)
+                text += f"   {monitored_text}\n"
             
             # Add course info if available
             if 'course_info' in file:
                 course = file['course_info']
-                text += f"   Course: {course.get('name', 'N/A')} - {course.get('session', 'N/A')} - {course.get('day', 'N/A')} - {course.get('time', 'N/A')}\n"
+                course_text = lang_manager.get_text(user_id, 'course_info',
+                                                  name=course.get('name', 'N/A'),
+                                                  session=course.get('session', 'N/A'),
+                                                  day=course.get('day', 'N/A'),
+                                                  time=course.get('time', 'N/A'))
+                text += f"   {course_text}\n"
             
             text += "\n"
         
         # Add notice about 90-day policy
-        text += "⚠️ NOTE: Files monitored for more than 90 days will be automatically deleted."
+        notice_text = lang_manager.get_text(user_id, 'auto_delete_notice')
+        text += notice_text
         
         bot.reply_to(message, text)
     except Exception as e:
         logger.error(f"Error in links_list: {e}", exc_info=True)
-        bot.reply_to(message, "An error occurred while retrieving your files. Please try again later.")
+        error_text = lang_manager.get_text(user_id, 'error_occurred')
+        bot.reply_to(message, error_text)
 
 @bot.message_handler(commands=['remove'])
 def remove_excel_link(message):
@@ -563,7 +813,8 @@ def remove_excel_link(message):
         user_id = message.from_user.id
         
         if len(get_args(message.text)) == 0:
-            bot.reply_to(message, "Usage: /remove <name>")
+            usage_text = lang_manager.get_text(user_id, 'remove_usage')
+            bot.reply_to(message, usage_text)
             return
             
         name = ' '.join(get_args(message.text))
@@ -578,14 +829,17 @@ def remove_excel_link(message):
         
         if result.deleted_count > 0:
             logger.info(f"File {name} removed successfully for user {user_id}")
-            bot.reply_to(message, f"File {name} removed successfully")
+            removed_text = lang_manager.get_text(user_id, 'file_removed', name=name)
+            bot.reply_to(message, removed_text)
         else:
             logger.warning(f"File {name} not found for user {user_id}")
-            bot.reply_to(message, f"File {name} not found in list")
+            not_found_text = lang_manager.get_text(user_id, 'file_not_found', name=name)
+            bot.reply_to(message, not_found_text)
             
     except Exception as e:
         logger.error(f"Error in remove_excel_link: {e}", exc_info=True)
-        bot.reply_to(message, "An error occurred while removing the file. Please try again later.")
+        error_text = lang_manager.get_text(message.from_user.id, 'error_occurred')
+        bot.reply_to(message, error_text)
 
 def is_admin(user_id):
     """Check if the user is the admin"""
@@ -598,11 +852,13 @@ def broadcast_command(message):
     
     if not is_admin(user_id):
         logger.warning(f"Unauthorized broadcast attempt by user {user_id}")
-        bot.reply_to(message, "You are not authorized to use this command.")
+        unauthorized_text = lang_manager.get_text(user_id, 'unauthorized')
+        bot.reply_to(message, unauthorized_text)
         return
     
     logger.info(f"Admin {user_id} initiated broadcast")
-    bot.reply_to(message, "You are about to send a message to all users. Please enter your broadcast message:")
+    prompt_text = lang_manager.get_text(user_id, 'broadcast_prompt')
+    bot.reply_to(message, prompt_text)
     bot.set_state(user_id, BroadcastStates.waiting_for_message, message.chat.id)
 
 @bot.message_handler(state=BroadcastStates.waiting_for_message, content_types=['text'])
@@ -616,7 +872,8 @@ def handle_broadcast_message(message):
     
     broadcast_text = message.text
     if not broadcast_text or broadcast_text.strip() == "":
-        bot.reply_to(message, "Empty message. Broadcast canceled.")
+        empty_text = lang_manager.get_text(user_id, 'broadcast_empty')
+        bot.reply_to(message, empty_text)
         bot.delete_state(user_id, message.chat.id)
         return
     
@@ -626,7 +883,8 @@ def handle_broadcast_message(message):
     # Start broadcasting in a separate thread to avoid blocking
     threading.Thread(target=send_broadcast, args=(formatted_message, user_id)).start()
     
-    bot.reply_to(message, "Broadcasting message to all users...")
+    broadcasting_text = lang_manager.get_text(user_id, 'broadcasting')
+    bot.reply_to(message, broadcasting_text)
     bot.delete_state(user_id, message.chat.id)
 
 def send_broadcast(message_text, admin_id):
@@ -653,8 +911,8 @@ def send_broadcast(message_text, admin_id):
                 fail_count += 1
         
         # Report results back to admin
-        result_message = f"Broadcast completed:\n- Sent to: {success_count} users\n- Failed: {fail_count} users"
-        bot.send_message(admin_id, result_message)
+        result_text = lang_manager.get_text(admin_id, 'broadcast_completed', success=success_count, fail=fail_count)
+        bot.send_message(admin_id, result_text)
         logger.info(f"Broadcast completed. Success: {success_count}, Failed: {fail_count}")
         
     except Exception as e:
@@ -667,7 +925,8 @@ def stats_command(message):
     user_id = message.from_user.id
     
     if not is_admin(user_id):
-        bot.reply_to(message, "You are not authorized to use this command.")
+        unauthorized_text = lang_manager.get_text(user_id, 'unauthorized')
+        bot.reply_to(message, unauthorized_text)
         return
     
     try:
@@ -681,20 +940,19 @@ def stats_command(message):
         )
         active_users_count = next(active_users).get('active_users', 0) if active_users.alive else 0
         
-        stats_text = (
-            f"📊 SYSTEM STATISTICS 📊\n\n"
-            f"Total users: {users_count}\n"
-            f"Active users: {active_users_count}\n"
-            f"Total files monitored: {files_count}\n"
-            f"System uptime: {get_uptime()}"
-        )
+        stats_text = lang_manager.get_text(user_id, 'stats_title')
+        stats_text += lang_manager.get_text(user_id, 'total_users', count=users_count) + "\n"
+        stats_text += lang_manager.get_text(user_id, 'active_users', count=active_users_count) + "\n"
+        stats_text += lang_manager.get_text(user_id, 'total_files', count=files_count) + "\n"
+        stats_text += lang_manager.get_text(user_id, 'system_uptime', uptime=get_uptime())
         
         bot.reply_to(message, stats_text)
         logger.info(f"Admin {user_id} requested statistics")
         
     except Exception as e:
         logger.error(f"Error retrieving statistics: {e}", exc_info=True)
-        bot.reply_to(message, "Error retrieving statistics. Please try again later.")
+        error_text = lang_manager.get_text(user_id, 'error_occurred')
+        bot.reply_to(message, error_text)
 
 # Track application start time for uptime calculation
 app_start_time = time.time()
@@ -717,25 +975,24 @@ def get_uptime():
 
 @bot.message_handler(commands=['help'])
 def help_command(message):
-    help_text = """
-Available commands:
-    /start - Start the bot
-    /add <code> <name> - Add a new file to monitor
-    /list - List all monitored files
-    /remove <name> - Remove a file from monitoring
-    /help - Show this help message
-    """
+    user_id = message.from_user.id
+    help_text = lang_manager.get_text(user_id, 'help_text')
     
     # Add admin commands if the user is an admin
-    if is_admin(message.from_user.id):
-        admin_commands = """
-Admin commands:
-    /broadcast - Send a message to all users
-    /stats - View system statistics
-    """
+    if is_admin(user_id):
+        admin_commands = lang_manager.get_text(user_id, 'admin_commands')
         help_text += admin_commands
     
     bot.reply_to(message, help_text)
+
+@bot.message_handler(commands=['donate'])
+def donate_command(message):
+    """Show donation information"""
+    user_id = message.from_user.id
+    donate_text = lang_manager.get_text(user_id, 'donate_text')
+    
+    bot.reply_to(message, donate_text)
+    logger.info(f"User {user_id} accessed donate information")
 
 @bot.message_handler(func=lambda message: True)
 def catch_all(message):
@@ -750,8 +1007,11 @@ def catch_all(message):
     
     if current_state == CourseSelectionStates.waiting_for_choice.name:
         handle_course_choice(message)
+    elif current_state == LanguageStates.waiting_for_language.name:
+        handle_language_choice(message)
     else:
-        bot.reply_to(message, "I don't understand that command. Try /help for a list of commands.")
+        unknown_text = lang_manager.get_text(user_id, 'unknown_command')
+        bot.reply_to(message, unknown_text)
 
 # MongoDB connection monitoring
 def check_mongo_connection():
