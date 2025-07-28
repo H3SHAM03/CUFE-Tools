@@ -273,6 +273,14 @@ Thank you for using CUFE Courses Watcher Bot! ❤️
 # Initialize language manager
 lang_manager = LanguageManager()
 
+# Initialize bot with state storage
+state_storage = StateMemoryStorage()
+BOT_TOKEN = os.getenv('BOT_TOKEN')
+bot = telebot.TeleBot(BOT_TOKEN, state_storage=state_storage)
+
+# Store temporary course data while waiting for user selection
+user_course_data = {}
+
 # Safe MongoDB operations with retry for transient errors
 @backoff.on_exception(backoff.expo, 
                      (mongo_errors.AutoReconnect, 
